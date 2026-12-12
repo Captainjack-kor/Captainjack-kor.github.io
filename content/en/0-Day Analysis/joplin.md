@@ -1,5 +1,5 @@
 ---
-title: "Joplin — Unbounded Title Length DoS (OOM)"
+title: "Joplin — Persistent OOM DoS via Unbounded Folder/Note Title Length (CVE-2025-57798)"
 severity: Moderate (5.5)
 type: CWE-770 (Allocation of Resources Without Limits or Throttling)
 cve: CVE-2025-57798
@@ -8,90 +8,123 @@ affected_version: "< 3.3.13"
 patched_version: "3.7.0"
 reporter: Hyeontaek Lim (Captainjack)
 date: 2026-05-15
+lang: en
 ---
 
 | | |
 | --- | --- |
-| **Severity** | <span class="sev">Moderate (5.5)</span> |
+| **Severity** | Moderate (CVSS 5.5) |
 | **CVSS 3.1** | `AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H` |
-| **Type** | CWE-770 — Allocation of Resources Without Limits or Throttling |
+| **Type** | CWE-770 (Allocation of Resources Without Limits or Throttling) |
 | **CVE** | CVE-2025-57798 |
-| **Affected** | `@joplin/app-desktop` &lt; 3.3.13 |
+| **Affected** | `@joplin/app-desktop` < 3.3.13 |
 | **Patched** | 3.7.0 |
 | **Advisory** | [GHSA-6jm8-gr87-q69x](https://github.com/laurent22/joplin/security/advisories/GHSA-6jm8-gr87-q69x) |
 
 ## Summary
 
-Joplin's note **title** input performs no maximum-length validation. An attacker can insert an excessively long string into a note title, causing **unbounded memory allocation** that drives the process into an **Out-Of-Memory (OOM)** condition and crashes the application.
+Joplin Desktop (< 3.3.13) does not enforce a maximum length on folder or note titles in the UI, the local Web Clipper REST API (`localhost:41184`), or the `Folder` model. Submitting an oversized (~50 MB) title persists the raw string to SQLite before the Electron renderer attempts to lay out and render it in the sidebar, exhausting memory (> 9.3 GB) and crashing the application. Because the record remains in SQLite, subsequent launches immediately crash on startup until the entry is manually removed from the database.
 
-Because the malicious title can be **persisted to disk**, the crash also recurs on every subsequent launch — turning a one-shot crash into a **persistent denial of service**.
+## Root Cause Analysis
 
-## Details
+### 1. Local REST Route (`packages/lib/services/rest/routes/folders.ts`)
 
-### Root Cause — No length limit on title input
+The REST API handler for `POST /folders` delegates directly to `defaultAction()` without inspecting request payload size or title length:
 
-The title field accepts arbitrarily large input and processes it without any size cap or throttling (CWE-770). The oversized string is allocated and handled in full, exhausting the heap. There are **two independent attack surfaces**:
-
-#### ▸ Surface 1 — UI (direct input)
-
-Typing or pasting an extremely long string directly into a note/notebook **Title** field triggers immediate memory blow-up and an OOM crash.
-
-#### ▸ Surface 2 — Local Web Service API (port 41184)
-
-Joplin exposes a local web service on **port `41184`**. An attacker holding a valid API token can `POST` a crafted request with an oversized `title` to the `/folders/` endpoint, forcing uncontrolled allocation until the heap limit is exceeded.
-
-```bash
-# Representative PoC — Local Web Service (requires a valid API token)
-TOKEN="<your_api_token>"
-TITLE=$(python3 -c "print('A' * 50_000_000)")   # ~50 MB title string
-
-curl -X POST "http://localhost:41184/folders/?token=${TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d "{\"title\": \"${TITLE}\"}"
+```typescript
+// packages/lib/services/rest/routes/folders.ts (lines 11, 39)
+export default async function(request: Request, id: string = null, link: string = null) {
+	...
+	return defaultAction(BaseModel.TYPE_FOLDER, request, id, link);
+}
 ```
+
+### 2. Model Validation (`packages/lib/models/Folder.ts:872-907`)
+
+`Folder.save()` checks parent self-reference, strips leading slashes, and blocks reserved titles, but applies no upper bound on `o.title.length`:
+
+```typescript
+// packages/lib/models/Folder.ts (lines 872-907)
+public static async save(o: FolderEntity, options: any = null) {
+	if (!options) options = {};
+
+	if (options.userSideValidation === true) {
+		if (!('duplicateCheck' in options)) options.duplicateCheck = true;
+		if (!('reservedTitleCheck' in options)) options.reservedTitleCheck = true;
+		if (!('stripLeftSlashes' in options)) options.stripLeftSlashes = true;
+
+		if (o.id && o.parent_id && o.id === o.parent_id) {
+			throw new Error('Parent ID cannot be the same as ID');
+		}
+	}
+
+	if (options.stripLeftSlashes === true && o.title) {
+		while (o.title.length && (o.title[0] === '/' || o.title[0] === '\\')) {
+			o.title = o.title.substr(1);
+		}
+	}
+
+	if (options.reservedTitleCheck === true && o.title) {
+		if (o.title === Folder.conflictFolderTitle())
+			throw new Error(_('Notebooks cannot be named "%s", which is a reserved title.', o.title));
+	}
+	// No length check on o.title — stored directly in SQLite
+```
+
+Once persisted, the Electron renderer attempts to lay out the 50 MB title string in the notebook sidebar, driving memory usage from ~755 MB idle to > 9.3 GB until the renderer crashes with OOM. Because the database write completes before rendering fails, restarting Joplin replays the same startup crash.
 
 ## Reproduction
 
-### Steps
+### Test Environment & Measurements
 
-```text
-1. Launch Joplin                         → local web service starts on :41184
-2. Observe baseline memory               → ~755 MB (normal operation)
-3. Input an extremely long string into a notebook/note "Title" field
-   (or send the API POST above)
-4. Memory consumption rapidly climbs     → exceeds ~9300 MB
-5. OOM error is raised                    → application terminates
-6. Service on :41184 shuts down
-7. Relaunch the application
-   → if the malicious title was persisted, the app crashes instantly on startup
-```
-
-### Memory observation
-
-| State | Memory |
+| State | Observed Memory |
 | --- | --- |
-| Normal operation | ~755 MB |
-| After oversized title | &gt; 9,300 MB → **OOM / crash** |
+| Idle after launch | ~755 MB |
+| After ~50 MB notebook title (UI or `POST /folders`) | > 9,300 MB → OOM crash |
+| Subsequent app relaunch | Crashes on startup while loading saved title |
 
-## Impact
+### Verification Steps
 
-- **Application crash / unexpected termination**, disrupting the user's workflow
-- **Data loss** of unsaved work at the moment of the crash
-- **System resource exhaustion** degrading overall machine responsiveness
+1. Start Joplin with the Web Clipper service enabled on `localhost:41184`.
 
-> [!danger] Persistent denial of service
-> If the oversized title is **saved**, it is reloaded on the next startup — so the application **crashes immediately every time it launches**, and the user cannot recover access to their notes without manually purging the malicious data.
+![Service start](images/joplin/1-service-start.png)
+
+2. Baseline memory remains stable around ~755 MB.
+
+![Normal memory](images/joplin/2-normal-memory.png)
+
+3. Submitting an oversized title causes memory to exceed 9,300 MB and terminates the app and local API service.
+
+![OOM crash](images/joplin/3-oom-crash.png)
+
+![Crash error](images/joplin/4-crash-error.png)
+
+4. Confirming normal `POST /folders` behavior versus an oversized payload via the local API:
+
+![API normal](images/joplin/5-api-normal.png)
+
+![API crash](images/joplin/6-api-crash.png)
+
+5. Relaunching Joplin reloads the saved SQLite row and reproduces the crash immediately on startup:
+
+![Relaunch crash](images/joplin/7-relaunch-crash.png)
+
+## Scope & Impact Assessment
+
+- **Preconditions (`AV:L/PR:L`)**: Triggering via the REST API requires the Web Clipper service to be enabled and access to the local API token (stored in Joplin's local settings directory), or local UI interaction. A local attacker with read access to user profile files could already access the SQLite database directly, which is why NVD/GHSA scores this at **Moderate (5.5)**.
+- **Persistence impact**: What elevates this above a transient OOM crash is persistence—reinstalling the desktop binary does not clear the SQLite profile directory, so affected users must manually delete or truncate the offending row in `database.sqlite` (or restore a backup) to recover.
+- **Remediation**: Enforce an explicit title length limit at both the model layer (`Folder.save()` / `Note.save()`) and the REST API boundary before writing to SQLite (patched in Joplin `3.7.0`).
 
 ## Timeline
 
-| Date       | Event                 |
-| ---------- | --------------------- |
-| 2026-05-15 | Advisory published    |
-| —          | Patched in `3.7.0`    |
-| —          | CVE-2025-57798 assigned |
+| Date | Event |
+| --- | --- |
+| 2026-05-15 | Advisory published ([GHSA-6jm8-gr87-q69x](https://github.com/laurent22/joplin/security/advisories/GHSA-6jm8-gr87-q69x)) |
+| — | Patched in Joplin `3.7.0` |
+| — | `CVE-2025-57798` assigned |
 
 ## References
 
-- [CWE-770: Allocation of Resources Without Limits or Throttling](https://cwe.mitre.org/data/definitions/770.html)
-- [GHSA-6jm8-gr87-q69x (Joplin advisory)](https://github.com/laurent22/joplin/security/advisories/GHSA-6jm8-gr87-q69x)
+- [GHSA-6jm8-gr87-q69x](https://github.com/laurent22/joplin/security/advisories/GHSA-6jm8-gr87-q69x)
 - [CVE-2025-57798](https://nvd.nist.gov/vuln/detail/CVE-2025-57798)
+- [CWE-770: Allocation of Resources Without Limits or Throttling](https://cwe.mitre.org/data/definitions/770.html)

@@ -1,139 +1,143 @@
 ---
-title: "Chafa — Integer overflow and OOB write with big output size in the Sixel Renderer"
+title: "Chafa v1.18.1 — 32-bit Signed Integer Overflow to Heap OOB Write in Sixel Canvas"
 severity: High
 type: CWE-190 (Integer Overflow) → CWE-122 (Heap-based Buffer Overflow)
-affected_component: "libchafa / chafa CLI"
+affected_component: "libchafa / chafa CLI — chafa-sixel-canvas.c"
 affected_version: "≤ 1.18.1"
 patched_version: "1.18.2"
-affected_file: chafa/internal/chafa-sixel-renderer.c
-affected_function: build_sixel_row_worker (line 387)
+affected_file: chafa/internal/chafa-sixel-canvas.c
+affected_function: "build_sixel_row_worker() (line 387)"
 reporter: Hyeontaek Lim (Captainjack)
 date: 2026-04-14
+lang: en
+tags:
+  - 0-day
+  - chafa
+  - integer-overflow
+  - heap-overflow
 ---
 
 | | |
 | --- | --- |
-| **Severity** | <span class="sev">High</span> *(self-assessed)* |
+| **Severity** | High |
 | **Type** | CWE-190 (Integer Overflow) → CWE-122 (Heap-based Buffer Overflow) |
-| **Affected** | `libchafa` / `chafa` &le; 1.18.1 |
-| **Patched** | 1.18.2 |
-| **Affected file** | `chafa/internal/chafa-sixel-renderer.c` → `build_sixel_row_worker()` (line 387) |
-| **Release** | [v1.18.2](https://github.com/hpjansson/chafa/releases/tag/1.18.2) |
+| **Affected** | `libchafa` / `chafa` ≤ 1.18.1 |
+| **Patched** | 1.18.2 ([v1.18.2 release](https://github.com/hpjansson/chafa/releases/tag/1.18.2)) |
+| **Affected file** | `chafa/internal/chafa-sixel-canvas.c` → `build_sixel_row_worker()` (line 387) |
+| **Status** | Patched upstream, CVE pending |
 
-## Summary
+## Executive Summary
 
-A signed integer-overflow vulnerability exists in the **Sixel renderer** of Chafa (`libchafa`). When an image is rendered in Sixel mode (`--format sixel`) with a large output width, a **32-bit signed multiplication overflows** before the result is passed to `g_malloc()`.
+In Chafa ≤ `1.18.1`, `build_sixel_row_worker()` computes the heap output buffer size for Sixel ANSI encoding in 32-bit signed `gint` arithmetic before implicitly widening the result to 64-bit `gsize` in `g_malloc()`. Because `chafa_canvas_config_set_geometry()` enforces no upper bound on `width`, passing a large canvas width causes `256 * (ctx->sixel_canvas->width + 5) * n_sixel_rows + 1` to wrap in 32-bit signed arithmetic—either sign-extending to an ~18 EB allocation abort (DoS) or wrapping past `2^32` into a tiny positive size (e.g., `513` bytes) while `build_sixel_row_ansi()` writes gigabytes of Sixel commands past the heap chunk.
 
-The wrapped value can become a **small positive integer**, producing an **undersized heap allocation**. The Sixel encoder then writes far more data than was allocated — an **out-of-bounds heap write** with partially attacker-influenced contents.
+Chafa `v1.18.2` fixed this bug alongside a broader family of 32-bit dimension multiplications across `chafa-sixel-canvas.c`, `chafa-indexed-image.c`, `chafa-canvas.c`, and `chafa-iterm2-canvas.c`.
 
-> [!danger] Remote attack surface via `libchafa`
-> When `libchafa` is embedded in a service that thumbnails or renders **untrusted images** (web apps, file managers, chat-preview pipelines), a crafted image combined with a large rendering width can trigger the overflow remotely — potentially leading to **remote code execution** depending on the heap layout and platform.
+---
 
-## Details
+## 1. Target Internals: Sixel Pipeline & Multi-Threaded Batching
 
-### Root cause — allocation size computed in 32-bit signed arithmetic
+### How Chafa Encodes Sixel Graphics
 
-The output-buffer size is computed entirely with `gint` (32-bit signed) before the implicit conversion to `g_malloc()`'s `gsize` (64-bit unsigned) parameter:
+DEC Sixel encodes raster graphics in horizontal bands of **6 vertical pixels** (`SIXEL_CELL_HEIGHT = 6`). For each 6-pixel band and each active palette pen (`0..255`), the encoder emits pen selection (`#<pen>`), 6-bit pixel bitmasks encoded as printable ASCII (`0x3F + bitmask`, range `?`..`~`), RLE runs (`!<count><char>`), carriage returns (`$`) between pens, and graphics newlines (`-`) between bands.
 
-```c
-// chafa/internal/chafa-sixel-renderer.c:387
-sixel_ansi = p = g_malloc(256 * (ctx->sixel_renderer->width + 5) * n_sixel_rows + 1);
-```
-
-Because `256 * (width + 5) * n_sixel_rows + 1` is evaluated in 32-bit signed arithmetic, overflow occurs *before* the value is widened to `gsize`. The converted result can be:
-
-- a **very large** number → out-of-memory abort (DoS), or
-- a **small positive** number → undersized allocation → **heap buffer overflow**.
-
-A related allocation at line 384 multiplies the same unchecked `width`, but its arithmetic differs:
+In [`chafa_sixel_canvas_build_ansi()`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/internal/chafa-sixel-canvas.c#L482-L510), Chafa splits the image height into horizontal batches and dispatches them across its worker thread pool:
 
 ```c
-// chafa/internal/chafa-sixel-renderer.c:384
-srow.data = g_malloc(sizeof(SixelData) * ctx->sixel_renderer->width);
+// chafa/internal/chafa-sixel-canvas.c (v1.18.1, lines 499-507)
+ctx.sixel_canvas = sixel_canvas;
+ctx.ptenc = &ptenc;
+
+build_sixel_palette (sixel_canvas, &ptenc);   // writes palette RGB to a fixed stack buffer
+
+chafa_process_batches (&ctx,
+                       (GFunc) build_sixel_row_worker,
+                       (GFunc) build_sixel_row_post,
+                       sixel_canvas->image->height,
+                       chafa_get_n_actual_threads (),
+                       SIXEL_CELL_HEIGHT);
 ```
 
-Here `sizeof(SixelData)` is a `gsize` (64-bit), so `width` is promoted and the multiplication is performed in **64-bit** arithmetic. For a positive `width` this does **not** wrap in 32-bit — it merely requests a large allocation (a DoS lever, not an undersized buffer). It only turns dangerous if `width_pixels` (computed in `gint` at `chafa-canvas.c:542`) has already wrapped negative, in which case the negative value converts to a huge `gsize`. The undersized-allocation primitive is therefore specific to **line 387**.
+Each worker (`build_sixel_row_worker`) independently allocates a worst-case scratch buffer `sixel_ansi` sized for `n_sixel_rows` bands × up to 256 palette pens × `(width + 5)` bytes per pass, writes encoded Sixel sequences into `sixel_ansi`, and hands the completed buffer to `build_sixel_row_post()` for sequential output.
 
-### Width propagation — user input reaches the allocation unchecked
+---
 
-User-supplied `--size W x H` flows straight to `canvas->config.width`, is multiplied by `cell_width`, and forwarded to the Sixel renderer with **no upper-bound validation** anywhere along the path:
+## 2. Entrypoint → Sink Walkthrough
+
+### Step 1: Unclamped Geometry Entrypoint ([`chafa-canvas-config.c:210-219`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/chafa-canvas-config.c#L210-L219))
 
 ```c
-// chafa/chafa-canvas.c:542
-canvas->width_pixels = canvas->config.width * canvas->config.cell_width;
+// chafa/chafa-canvas-config.c (v1.18.1, lines 210-219)
+void
+chafa_canvas_config_set_geometry (ChafaCanvasConfig *config, gint width, gint height)
+{
+    g_return_if_fail (config != NULL);
+    g_return_if_fail (config->refs > 0);
+    g_return_if_fail (width > 0);
+    g_return_if_fail (height > 0);
 
-// chafa/chafa-canvas.c:448
-canvas->pixel_renderer = chafa_sixel_renderer_new(canvas->width_pixels, ...);
+    config->width = width;
+    config->height = height;
+}
 ```
 
-```text
---size 4200000x12
-    ↓
-canvas->config.width        = 4,200,000
-    ↓
-width_pixels = width × cell_width        (gint multiply, no clamp)
-    ↓
-sixel_renderer->width       = 4,200,000 (or a multiple)
-    ↓
-build_sixel_row_worker()    → overflow at the g_malloc() expression
+Neither the CLI `--size` parser nor `chafa_canvas_config_set_geometry()` clamps `width` or `height` to a safe maximum, so an arbitrary positive 32-bit `gint` flows straight into `sixel_canvas->width`.
+
+### Step 2: 32-Bit Signed Multiplication Before `g_malloc()` ([`chafa-sixel-canvas.c:375-406`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/internal/chafa-sixel-canvas.c#L375-L406))
+
+```c
+// chafa/internal/chafa-sixel-canvas.c (v1.18.1, lines 375-406)
+static void
+build_sixel_row_worker (ChafaBatchInfo *batch, const BuildSixelsCtx *ctx)
+{
+    SixelRow srow;
+    gchar *sixel_ansi, *p;
+    gint n_sixel_rows;
+    gint i;
+
+    n_sixel_rows = (batch->n_rows + SIXEL_CELL_HEIGHT - 1) / SIXEL_CELL_HEIGHT;
+    srow.data = g_malloc (sizeof (SixelData) * ctx->sixel_canvas->width);
+    chafa_bitfield_init (&srow.filter_bits, ((ctx->sixel_canvas->width + FILTER_BANK_WIDTH - 1) / FILTER_BANK_WIDTH) * 256);
+
+    sixel_ansi = p = g_malloc (256 * (ctx->sixel_canvas->width + 5) * n_sixel_rows + 1);
+
+    for (i = 0; i < n_sixel_rows; i++)
+    {
+        ...
+        p = build_sixel_row_ansi (ctx->sixel_canvas, &srow, p, ...);
+        if (!is_global_last_row)
+            *(p++) = '-';
+    }
 ```
 
-### Overflow arithmetic — large-value path (DoS)
+Contrast line 384 with line 387:
+- **Line 384**: `sizeof (SixelData)` has type `size_t` (`gsize`), promoting the multiplication to 64-bit unsigned.
+- **Line 387**: Every operand (`256`, `ctx->sixel_canvas->width`, `5`, `n_sixel_rows`, `1`) is a 32-bit signed `int`/`gint`. The full arithmetic evaluates in 32-bit signed space and only widens to `gsize` on the function call boundary to `g_malloc()`.
 
-With `width = 4,200,000`, `n_sixel_rows = 2`:
+### Step 3: Exact Overflow Regimes (`n_sixel_rows = 2`, factor `256 * 2 = 512`)
 
-```text
-256 × (4,200,000 + 5) × 2 + 1 = 2,150,402,561
-INT_MAX                        = 2,147,483,647
+| Scenario | `width` | Mathematical Value | 32-bit Signed Result | Widened `gsize` passed to `g_malloc()` | Effect |
+| --- | ---: | ---: | ---: | --- | --- |
+| Normal | `1,000` | `514,561` | `514,561` | `514,561` B | Safe |
+| Negative wrap | `4,200,000` | `2,150,402,561` | `-2,144,564,735` | `0xFFFFFFFF802C0A01` (~18 EB) | Immediate OOM abort (DoS) |
+| Positive wrap | `8,388,604` (`2^23 - 4`) | `4,294,967,809` (`2^32 + 513`) | `513` | **`513` B** | **Heap OOB write** (`build_sixel_row_ansi` writes past 513 B chunk) |
 
-Overflow:  2,150,402,561 > INT_MAX
-gint (wrap):   -2,144,564,735
-→ gsize:       0xFFFFFFFF802C8A01   → huge allocation → OOM
-```
+### Data Written Past the Chunk
 
-### Overflow arithmetic — "magic width" path (heap overflow)
+`build_sixel_row_ansi()` writes exclusively printable ASCII Sixel grammar bytes into `sixel_ansi` (distinct from `build_sixel_palette()`, which writes RGB palette definitions into its own stack buffer):
 
-A carefully chosen width wraps the expression to a **small positive integer**, so a tiny buffer is allocated while the encoder writes megabytes:
-
-```text
-Target:  256 × (w + 5) × 2  ≡  small_value (mod 2^32)
-
-Example: w = 8,388,604   (= 2^23 − 4)
-  512 × (8,388,604 + 5) = 512 × 8,388,609 = 2^32 + 512 = 4,294,967,808
-  + 1                                    → 4,294,967,809
-  truncated to 32-bit (mod 2^32)         → 513
-  g_malloc(513)                          ← allocated (just 513 bytes)
-  actual write ≈ 256 × 8,388,609 × 2 ≈ 4.29 GB of sixel data
-  → heap buffer overflow of several GB
-```
-
-### Write-primitive analysis
-
-The bytes written past the buffer come from `build_sixel_row_ansi()`, which encodes pixel data as Sixel escape sequences:
-
-| Byte | Value | Source |
+| Token | Byte range | Origin in `build_sixel_row_ansi()` |
 | --- | --- | --- |
-| `$`  | 0x24 | Sixel carriage-return |
-| `-`  | 0x2D | Sixel graphics newline |
-| `#`  | 0x23 | Pen intro character |
-| `;`  | 0x3B | Pen field separator |
-| `0`–`9` | 0x30–0x39 | Decimal RGB values (0–100), pen index |
-| `?`–`~` | 0x3F–0x7E | Sixel data characters |
+| `$` | `0x24` | Carriage return between color passes |
+| `-` | `0x2D` | Graphics newline between 6-pixel bands |
+| `#<pen>` | `0x23`, `'0'..'9'` | Palette pen index `0..255` (`format_pen()`) |
+| `!<n>` | `0x21`, `'0'..'9'` | RLE repeat count (`format_schar_reps()`) |
+| `?`–`~` | `0x3F..0x7E` | 6-bit pixel bitmasks (`0x3F + bits`) from quantized input image |
 
-The decimal RGB values (0–100) are derived directly from the input image's palette, giving an attacker who controls the image **partial influence over the overflow contents** — not a full arbitrary write, but enough to shape some of the overwritten bytes.
+---
 
-## Reproduction
+## 3. Reproduction Overview
 
-### Build prerequisites
-
-```bash
-sudo apt-get install -y autoconf automake libtool pkg-config
-sudo apt-get install -y libglib2.0-dev libfreetype6-dev
-sudo apt-get install -y libavif-dev libheif-dev libjpeg-dev librsvg2-dev \
-                        libtiff-dev libwebp-dev libjxl-dev
-```
-
-### Build with AddressSanitizer
+Compile Chafa `v1.18.1` with AddressSanitizer enabled:
 
 ```bash
 ./autogen.sh
@@ -141,38 +145,55 @@ CFLAGS="-fsanitize=address -g -O0" LDFLAGS="-fsanitize=address" ./configure
 make -j$(nproc)
 ```
 
-### PoC
+Invoking `chafa --format sixel --size <wrapped-width>x12 <image>` triggers an AddressSanitizer `heap-buffer-overflow WRITE` inside `build_sixel_row_ansi()`. *(Exact PoC generator withheld pending CVE assignment.)*
 
-> [!note] PoC withheld
-> `poc.py` (the crafted-PNG generator) and the exact trigger command will be published after a CVE is assigned.
+---
 
-Once Chafa is built with AddressSanitizer, the crafted PNG is rendered in Sixel mode at the "magic width" that wraps the allocation size to a small positive value (see the arithmetic above):
+## 4. Patch Analysis (v1.18.2) & Sibling-Canvas Variant Audit
 
-```bash
-# render the crafted image at the overflow-triggering width
-chafa --format sixel --size <magic-width>x12 crash.png
+Chafa [`v1.18.2`](https://github.com/hpjansson/chafa/compare/1.18.1...1.18.2) treated this as a codebase-wide 32-bit dimension-overflow class and promoted operands to `gsize` across multiple renderers:
+
+```diff
+--- a/chafa/internal/chafa-sixel-canvas.c (v1.18.1)
++++ b/chafa/internal/chafa-sixel-canvas.c (v1.18.2)
+@@ -381,10 +381,10 @@ build_sixel_row_worker (ChafaBatchInfo *batch, const BuildSixelsCtx *ctx)
+     n_sixel_rows = (batch->n_rows + SIXEL_CELL_HEIGHT - 1) / SIXEL_CELL_HEIGHT;
+-    srow.data = g_malloc (sizeof (SixelData) * ctx->sixel_canvas->width);
++    srow.data = g_malloc (sizeof (SixelData) * (gsize) ctx->sixel_canvas->width);
+     chafa_bitfield_init (&srow.filter_bits, ((ctx->sixel_canvas->width + FILTER_BANK_WIDTH - 1) / FILTER_BANK_WIDTH) * 256);
+
+-    sixel_ansi = p = g_malloc (256 * (ctx->sixel_canvas->width + 5) * n_sixel_rows + 1);
++    sixel_ansi = p = g_malloc (256 * ((gsize) ctx->sixel_canvas->width + 5) * n_sixel_rows + 1);
 ```
 
-AddressSanitizer reports a **heap-buffer-overflow WRITE** originating in `build_sixel_row_ansi()` and reached from `build_sixel_row_worker()` (`chafa/internal/chafa-sixel-renderer.c:387`): the undersized `g_malloc()` buffer is overrun as the Sixel encoder emits far more data than was allocated.
+| File & Lines | Vulnerable v1.18.1 Expression | v1.18.2 Status |
+| --- | --- | --- |
+| [`chafa-sixel-canvas.c:384,387,396`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/internal/chafa-sixel-canvas.c#L384-L397) | `256 * (width + 5) * n_sixel_rows + 1`, `image->width * row` | Patched with `(gsize)` casts |
+| [`chafa-indexed-image.c:84,161,384,539`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/internal/chafa-indexed-image.c#L81-L86) | `dest_width * first_row`, `dest_width * dest_height` | Patched with `(gsize)` casts |
+| [`chafa-canvas.c:1452,1552,1952`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/chafa-canvas.c#L1452) | `config.width * config.height`, `y * width + x` | Patched with `(gsize)` casts |
+| [`chafa-iterm2-canvas.c:123`](https://github.com/hpjansson/chafa/blob/1.18.1/chafa/internal/chafa-iterm2-canvas.c#L123) | `width * height * sizeof (guint32)` (left-to-right `gint * gint`) | Updated in `v1.18.2` |
+| [`chafa-sixel-canvas.c:385`](https://github.com/hpjansson/chafa/blob/1.18.2/chafa/internal/chafa-sixel-canvas.c#L385) | `((width + FILTER_BANK_WIDTH - 1) / FILTER_BANK_WIDTH) * 256` | Still 32-bit `gint` *(requires much larger `width` due to division)* |
 
-## Impact
+**Defense-in-depth note**: Casting to `gsize` eliminates 32-bit wraparound on 64-bit platforms (`sizeof(gsize) == 8`), while on 32-bit builds `gsize` remains 32-bit; clamping maximum geometry in `chafa_canvas_config_set_geometry()` provides architecture-independent protection.
 
-- **Out-of-bounds heap write** with partially attacker-influenced contents (Sixel-encoded palette bytes), corrupting adjacent heap data and potentially leading to **remote code execution** depending on heap layout and platform.
-- **Denial of service** via the large-value path — an oversized rendering width forces a multi-gigabyte allocation and an out-of-memory abort.
+---
 
-> [!danger] Untrusted-image rendering pipelines
-> Any service that embeds `libchafa` to thumbnail or preview **untrusted images** with a caller-controlled output width (web apps, file managers, chat-preview workers) is remotely exposed: a crafted image combined with a large width reaches the vulnerable allocation with **no upper-bound check** anywhere along the path.
+## 5. Exploitability Assessment
+
+- **Required attack surface**: An attacker must control the output canvas geometry (`--size` or `chafa_canvas_config_set_geometry()`), not merely an image file—applicable to preview wrappers, thumbnailers, or web services forwarding user dimensions to `libchafa`.
+- **Practical RCE constraints**: The overflow is a **wild, linear write** (continuing for megabytes/gigabytes until hitting an unmapped page) restricted strictly to printable ASCII bytes (`0x21..0x7E`, no NULs or raw binary addresses). On modern 64-bit Linux with glibc hardening and ASLR, **this is not practically viable for reliable standalone RCE**. The realistic impact is Denial of Service (OOM or heap-corruption crash), though because `build_sixel_row_worker()` executes concurrently across threads sharing a heap arena, adjacent worker objects can be corrupted before the thread hits an unmapped page.
 
 ## Timeline
 
-| Date       | Event                  |
-| ---------- | ---------------------- |
+| Date | Event |
+| --- | --- |
 | 2026-04-14 | Vulnerability reported |
-| —          | Patched in `1.18.2`    |
-| TBD        | CVE assigned           |
+| 2026-04 | Fixed in Chafa `v1.18.2` |
+| TBD | CVE assignment pending |
 
 ## References
 
+- [Chafa v1.18.1 → v1.18.2 Compare](https://github.com/hpjansson/chafa/compare/1.18.1...1.18.2)
+- [Chafa v1.18.2 Release](https://github.com/hpjansson/chafa/releases/tag/1.18.2)
 - [CWE-190: Integer Overflow or Wraparound](https://cwe.mitre.org/data/definitions/190.html)
 - [CWE-122: Heap-based Buffer Overflow](https://cwe.mitre.org/data/definitions/122.html)
-- [Chafa 1.18.2 release](https://github.com/hpjansson/chafa/releases/tag/1.18.2)

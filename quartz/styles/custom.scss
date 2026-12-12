@@ -83,6 +83,61 @@ table {
   flex-shrink: 0;
 }
 
+// ===== Mobile responsive fixes =====
+@media (max-width: 800px) {
+  // 사이트 타이틀 "Captainjack" — 모바일에서 축소
+  .page-title {
+    font-size: 1.1rem !important;
+    margin: 0.2rem 0 !important;
+  }
+
+  // 고정 헤더 — 겹침 방지
+  header {
+    height: 2rem !important;
+    padding: 0 0.6rem !important;
+    gap: 0.4rem !important;
+  }
+  #quartz-root.page > #quartz-body {
+    margin-top: 2rem !important;
+  }
+
+  // 페이지 제목
+  .article-title {
+    font-size: 1.3rem !important;
+    line-height: 1.3;
+    margin: 0.4rem 0 !important;
+  }
+
+  // 본문 헤딩
+  article h1 { font-size: 1.25rem; }
+  article h2 { font-size: 1.1rem; }
+  article h3 { font-size: 1rem; }
+
+  // 테이블 가로 스크롤
+  article table {
+    display: block;
+    overflow-x: auto;
+    white-space: nowrap;
+    font-size: 0.8rem;
+  }
+
+  // 코드 블록
+  article pre {
+    font-size: 0.75rem;
+    overflow-x: auto;
+  }
+
+  // 콘텐츠 여백
+  article {
+    padding: 0 0.2rem;
+  }
+
+  // 사이드바
+  .sidebar {
+    padding: 0 0.5rem !important;
+  }
+}
+
 // ===== Explorer: active (clicked) document link — strong red =====
 .explorer {
   ul li > a.active {
@@ -136,36 +191,33 @@ table {
 }
 
 // ===== Fixed full-width top bar (language + theme toggles) =====
+// 데스크탑에서만 고정, 모바일에서는 일반 flow
 $topbarHeight: 2.8rem;
 
-// The page <header> holds only the toggle components (LangToggle, Darkmode,
-// ReaderMode). Pin it to the very top, spanning the full viewport width, above
-// the sidebars and content. Article title / breadcrumbs are siblings, so they
-// stay in the center column and are NOT pulled up.
-header {
-  position: fixed;
-  inset: 0 0 auto 0; // top:0 left:0 right:0
-  z-index: 100;
-  height: $topbarHeight;
-  margin: 0;
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 1rem;
-  padding: 0 1.5rem;
-  background: var(--light);
-  border-bottom: 1px solid var(--lightgray);
-  backdrop-filter: saturate(1.1);
-}
+@media (min-width: 801px) {
+  header {
+    position: fixed;
+    inset: 0 0 auto 0;
+    z-index: 100;
+    height: $topbarHeight;
+    margin: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 1rem;
+    padding: 0 1.5rem;
+    background: var(--light);
+    border-bottom: 1px solid var(--lightgray);
+    backdrop-filter: saturate(1.1);
+  }
 
-// push the page grid below the fixed bar (margin survives base's non-desktop padding reset)
-#quartz-root.page > #quartz-body {
-  margin-top: $topbarHeight;
-}
+  #quartz-root.page > #quartz-body {
+    margin-top: $topbarHeight;
+  }
 
-// keep sticky sidebars below the bar instead of scrolling under it
-#quartz-root.page > #quartz-body .sidebar {
-  top: $topbarHeight;
-  height: calc(100vh - #{$topbarHeight});
+  #quartz-root.page > #quartz-body .sidebar {
+    top: $topbarHeight;
+    height: calc(100vh - #{$topbarHeight});
+  }
 }
