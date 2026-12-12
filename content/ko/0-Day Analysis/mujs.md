@@ -118,7 +118,35 @@ static js_Iterator *itflatten(js_State *J, js_Object *obj)
 
 ---
 
-## 3. 재현 및 실측 크래시 임계 깊이
+## 3. 발굴 (libFuzzer) 및 실측 크래시 임계 깊이
+
+`mujs`는 저장소 내 퍼즈 하네스가 없고 OSS-Fuzz에도 미등록 상태였기 때문에, ASAN 빌드에서 `js_dostring()`을 직접 호출하는 최소 `libFuzzer` 하네스를 작성해 퍼징을 수행했다.
+
+```c
+// fuzz_eval.c — mujs eval 커스텀 libFuzzer 하네스
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mujs.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 1 || size > 8192) return 0;
+    char *code = malloc(size + 1);
+    if (!code) return 0;
+    memcpy(code, data, size);
+    code[size] = 0;
+
+    js_State *J = js_newstate(NULL, NULL, 0);
+    if (J) {
+        js_dostring(J, code);
+        js_freestate(J);
+    }
+    free(code);
+    return 0;
+}
+```
+
+퍼징 과정에서 `itflatten()`(`jsproperty.c:269-270`) 내부의 ASAN `stack-overflow` 크래시가 포착되었고, 이를 4줄짜리 결정적 PoC로 최소화했다.
 
 ```javascript
 var o = {};
@@ -182,10 +210,47 @@ for (var k in o) {}  // OP_ITERATOR -> jsV_newiterator() -> itflatten() -> SIGSE
 ### 가드 페이지가 없는 임베디드 / RTOS 환경 (MPU 비활성화 베어메탈·FreeRTOS)
 
 - **`itflatten()` 프레임의 단순 인접 `saved LR` 덮어쓰기만으로는 RCE가 성립하지 않는다**: 각 스택 프레임이 기록하는 값은 `itflatten` 내부의 고정 리턴 주소, 프레임 포인터, `js_State *J`, `js_Object *obj`, `iter(0)`뿐이다. `obj + 0` 역시 공격자 셸코드가 아니라 `enum js_Class type` 헤더이므로 인접 태스크의 리턴 주소를 덮어써도 직접 임의 코드 실행으로 이어지지 않는다.
-- **이론상 조건부 RCE가 성립하려면 힙-스택 인접 배치와 언와인딩 쓰기 프리미티브가 결합되어야 한다**:
-  1. **Stack-into-Free-Chunk → `itnewnode()` 자기 프레임 덮어쓰기**: FreeRTOS처럼 태스크 스택이 힙(`pvPortMalloc`) 내부에 할당되고 `stack_lo` 바로 아래에 Free 청크가 인접한 경우, 프로토타입 체인 깊이를 정밀 조절해 `itflatten()` 프레임이 Free 청크 상단(페이로드 끝)에만 걸치고 하단 청크 헤더는 살린 채 `obj->prototype == NULL`에서 재귀를 멈출 수 있다. 이어지는 언와인딩 과정에서 `itwalk()` → [`itnewnode()`](https://github.com/ArtifexSoftware/mujs/blob/1.3.11/jsproperty.c#L244-L250) → `js_malloc()`이 해당 Free 청크를 재할당하면, `memcpy(node->name, name, strlen(name) + 1)`로 공격자가 제어하는 JS 프로퍼티 이름 문자열이 활성 `itflatten()` 스택 프레임의 리턴 주소 위에 직접 덮어쓰일 수 있다(내부 NUL 불가·UTF-8 제약 존재, 단 끝 바이트 `\x00` 1바이트는 상위 0x00 주소에 활용 가능).
-  2. **인접 RTOS TCB(`pxTopOfStack`) 포인터 피벗**: `stack_lo` 바로 아래에 다른 태스크의 TCB가 존재하고 `itflatten()` 프레임의 `obj` 포인터가 `pxTopOfStack` 위치에 떨어지면, 다음 컨텍스트 스위치 시 스케줄러가 공격자 제어 객체 내부(`u.s.shrstr[16]`, `u.number` 등)를 스택으로 오인해 레지스터를 복원할 여지가 있다.
-- **실질적 결론**: MMU 가드 페이지가 동작하는 데스크톱·모바일·Linux 기반 임베디드 MuJS/MuPDF 환경에서는 <strong>100% 가용성 침해(DoS)</strong>에 한정되며, 제어 흐름 탈취(RCE)는 MPU 가드가 비활성화되고 힙-스택 인접 조건이 충족되는 극히 제한적인 베어메탈/RTOS 환경에서만 이론적으로 검토할 수 있다.
+- **언와인딩 쓰기 프리미티브 (`Stack-into-Heap` → `itnewnode()` 자기 프레임 덮어쓰기)**:
+  - MPU 가드 없이 힙과 스택이 단일 SRAM에서 마주 보고 성장하거나 스택 바로 아래에 재할당 가능한 힙 영역이 인접한 경우, 프로토타입 체인 깊이를 조절해 `itflatten()` 프레임이 힙 영역까지 내려간 뒤 `obj->prototype == NULL`에서 재귀를 멈출 수 있다.
+  - 이어지는 언와인딩 단계에서 `itwalk()` → [`itnewnode()`](https://github.com/ArtifexSoftware/mujs/blob/1.3.11/jsproperty.c#L244-L250) → `js_malloc()`이 스택 프레임과 겹친 힙 공간을 할당받으면, `memcpy(node->name, name, strlen(name) + 1)`로 공격자 제어 JS 프로퍼티 이름 문자열이 활성 `itflatten()` 프레임의 리턴 주소 위에 직접 덮어쓰일 수 있다(내부 NUL 불가·UTF-8 제약 존재, 단 끝 바이트 `\x00` 1바이트는 상위 0x00 주소에 활용 가능).
+  - 별도로 `stack_lo` 바로 아래에 다른 태스크의 RTOS TCB가 인접해 있다면 `obj` 포인터로 `pxTopOfStack`을 덮어 컨텍스트 복원 시 공격자 객체 내부로 스택 피벗을 유도할 여지가 있다.
+
+#### QEMU ARM Cortex-M3 (`mps2-an385`, MPU 없음) 실증 실험
+
+가드 페이지가 없는 환경에서 실제로 `itnewnode()` 할당이 활성 `itflatten()`의 `LR` 슬롯을 침범하는지 확인하기 위해, **QEMU `mps2-an385` (ARM Cortex-M3)** 환경에서 MPU를 비활성화하고 `newlib _sbrk` 단일 SRAM 힙-스택 구성을 올려 순수 JS(`depth = 2000`, 객체당 40바이트 프로퍼티 이름 1개)로 실험했다.
+
+```text
+낮은 주소                                              높은 주소
+┌───────────────────┬────────────────────────┬───────────────────┐
+│ Heap (newlib sbrk)│ ← 충돌 지점 (MPU 없음) → │ Stack (↓ 성장)    │
+│ ↑ 성장            │                        │ itflatten() 프레임│
+└───────────────────┴────────────────────────┴───────────────────┘
+```
+
+Cortex-M3 HardFault 핸들러에서 캡처된 실제 진단 로그:
+
+```text
+=== HARDFAULT ===
+MSP=0x2005FEC8
+sbrk_max=0x20060000
+sbrk_cross=1
+R0=0x200288A8 R1=0xA3696690 R2=0x41414141 R3=0x00000001
+R12=0x836BEE35 LR=0x00000E5B PC=0x0001A90A PSR=0x61000200
+
+>>> R2=0x41414141 CONTAINS PROPERTY NAME BYTES! <<<
+
+--- PROP-IN-LR SCAN (itflatten frames, 16B stride) ---
+  FOUND @0x2005005C LR=0x42424242 (PROP BYTES!)
+  FOUND @0x2005006C LR=0x46464646 (PROP BYTES!)
+  FOUND @0x2005007C LR=0x4A4A4A4A (PROP BYTES!)
+Result: 1221/4080 potential LR slots contain property name bytes
+```
+
+JS 프로퍼티 이름 패턴을 바꿀 때마다 폴트 주소가 정확히 1:1로 연동되었다(`"AAAA"` → `0x41414141`, `"BBBB"` → `0x42424242`, `"CCCC"` → `0x43434343`). 즉, MPU 없는 단일 SRAM `_sbrk` 구성에서는 `itnewnode()`가 실제로 활성 `itflatten()` 스택 프레임의 `LR` 슬롯까지 공격자 문자열 바이트로 덮어쓸 수 있음이 확인되었다.
+
+- **적용 범위 한계 및 실질적 결론**:
+  - 위 실험은 **MPU 가드가 꺼진 `newlib _sbrk` 단일 힙-스택 구성** 기준이며, 정적 배열 기반 힙(`heap_1`~`heap_5`)이나 하드웨어 MPU 스택 가드를 사용하는 일반 FreeRTOS 구성에서는 `_sbrk` 충돌이 발생하지 않는다. 또한 UTF-8·NUL 제약 하에서의 결정적 셸코드 실행까지는 실증하지 않았다.
+  - MMU 가드 페이지가 동작하는 데스크톱·모바일·Linux 기반 임베디드 MuJS/MuPDF 환경에서는 <strong>100% 가용성 침해(DoS)</strong>에 한정되며, 제어 흐름 손상은 MPU 가드가 없고 힙-스택 영역이 맞닿는 특수 베어메탈/RTOS 빌드로 엄격히 제한된다.
 
 ## 타임라인
 

@@ -127,7 +127,35 @@ Why the compiler cannot optimize this away:
 
 ---
 
-## 3. Reproduction & Measured Thresholds
+## 3. Discovery (libFuzzer) & Reproduction Thresholds
+
+Because `mujs` ships without an in-repo fuzz harness and is not enrolled in OSS-Fuzz, I wrote a minimal `libFuzzer` target exercising `js_dostring()` under ASAN:
+
+```c
+// fuzz_eval.c — custom libFuzzer harness for mujs
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mujs.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 1 || size > 8192) return 0;
+    char *code = malloc(size + 1);
+    if (!code) return 0;
+    memcpy(code, data, size);
+    code[size] = 0;
+
+    js_State *J = js_newstate(NULL, NULL, 0);
+    if (J) {
+        js_dostring(J, code);
+        js_freestate(J);
+    }
+    free(code);
+    return 0;
+}
+```
+
+Fuzzing surfaced an ASAN `stack-overflow` inside `itflatten()` (`jsproperty.c:269-270`), which reduced to a 4-line deterministic PoC:
 
 ```javascript
 var o = {};
@@ -195,10 +223,47 @@ Post-patch, `itwalk()` remains recursive, which is bounded because `obj->propert
 ### Guard-Page-Less Embedded / RTOS Targets (Bare-Metal, FreeRTOS without MPU)
 
 - **Naive return-address overwrite by `itflatten()` frames alone does not yield RCE**: each pushed frame contains only non-attacker-controlled engine values — fixed return address inside `itflatten`, saved frame pointer, `js_State *J`, `js_Object *obj`, and `iter = NULL`. Because `obj + 0` begins with `enum js_Class type` rather than attacker-chosen machine code, colliding a frame onto an adjacent task's saved `LR` produces a crash rather than direct shellcode execution.
-- **Theoretical conditional RCE requires heap/stack adjacency plus an unwinding write primitive**:
-  1. **Stack-into-Free-Chunk → `itnewnode()` self-frame overwrite**: On RTOSes where task stacks are carved directly out of the heap (e.g., `pvPortMalloc` in FreeRTOS without MPU stack guards), if a free heap chunk sits immediately below `stack_lo`, tuning prototype chain depth can land active `itflatten()` frames in the upper tail of the free chunk without corrupting the allocator header at its base. Once recursion stops at `obj->prototype == NULL`, unwinding invokes `itwalk()` → [`itnewnode()`](https://github.com/ArtifexSoftware/mujs/blob/1.3.11/jsproperty.c#L244-L250) → `js_malloc()` and copies an attacker-controlled JS property name (`memcpy(node->name, name, strlen(name) + 1)`) across the live `itflatten()` stack frame (constrained to valid UTF-8 and no embedded NUL bytes, though the trailing `\x00` can populate a zero MSB).
-  2. **Adjacent RTOS TCB stack-pointer pivot**: If another task's TCB sits directly below `stack_lo`, overwriting `pxTopOfStack` with an `obj` pointer (`js_Object *`) could redirect context restoration on the next scheduler switch into attacker-controlled object fields (such as `u.s.shrstr[16]` or `u.number`).
-- **Practical verdict**: Across real-world desktop, mobile, and Linux-based embedded deployments of MuJS/MuPDF (all of which enforce MMU guard pages), the realistic impact remains **Availability (DoS)**. Control-flow hijacking is restricted strictly to specialized guard-less bare-metal/RTOS builds with deterministic heap-stack layout adjacency.
+- **Unwinding write primitive (`Stack-into-Heap` → `itnewnode()` self-frame overwrite)**:
+  - On bare-metal/RTOS layouts where the heap grows upward toward a guard-less descending stack (or where a task stack sits immediately above an available heap region), tuning prototype chain depth allows `itflatten()` frames to descend into heap memory and stop cleanly at `obj->prototype == NULL`.
+  - During unwinding, `itwalk()` invokes [`itnewnode()`](https://github.com/ArtifexSoftware/mujs/blob/1.3.11/jsproperty.c#L244-L250) → `js_malloc()` and copies attacker-controlled JS property names (`memcpy(node->name, name, strlen(name) + 1)`) directly across the overlapping active `itflatten()` stack frames (subject to valid UTF-8 / no embedded NUL constraints, though the trailing `\x00` can populate a zero MSB).
+  - Separately, if an adjacent RTOS TCB sits below `stack_lo`, overwriting `pxTopOfStack` with an `obj` pointer (`js_Object *`) could pivot context restoration into attacker-controlled object fields.
+
+#### Experimental Validation (QEMU ARM Cortex-M3, `mps2-an385`, No MPU)
+
+To test whether `itnewnode()` heap allocations actually collide with and overwrite live `itflatten()` `LR` slots when guard pages are absent, I built `mujs` on **QEMU `mps2-an385` (ARM Cortex-M3)** using a single-SRAM `newlib _sbrk` heap-below-stack layout with MPU disabled, triggering pure JavaScript (`depth = 2000`, 1 property with a 40-byte controlled name per object):
+
+```text
+Low Address                                           High Address
+┌───────────────────┬────────────────────────┬───────────────────┐
+│ Heap (newlib sbrk)│ ← collision (no MPU) → │ Stack (grows ↓)   │
+│ grows ↑           │                        │ itflatten() frames│
+└───────────────────┴────────────────────────┴───────────────────┘
+```
+
+Observed diagnostic output from the Cortex-M3 HardFault handler:
+
+```text
+=== HARDFAULT ===
+MSP=0x2005FEC8
+sbrk_max=0x20060000
+sbrk_cross=1
+R0=0x200288A8 R1=0xA3696690 R2=0x41414141 R3=0x00000001
+R12=0x836BEE35 LR=0x00000E5B PC=0x0001A90A PSR=0x61000200
+
+>>> R2=0x41414141 CONTAINS PROPERTY NAME BYTES! <<<
+
+--- PROP-IN-LR SCAN (itflatten frames, 16B stride) ---
+  FOUND @0x2005005C LR=0x42424242 (PROP BYTES!)
+  FOUND @0x2005006C LR=0x46464646 (PROP BYTES!)
+  FOUND @0x2005007C LR=0x4A4A4A4A (PROP BYTES!)
+Result: 1221/4080 potential LR slots contain property name bytes
+```
+
+Varying the JS property name pattern produced a direct 1:1 correlation in the faulting address (`"AAAA"` → `0x41414141`, `"BBBB"` → `0x42424242`, `"CCCC"` → `0x43434343`), confirming that `itnewnode()` overwrites active `itflatten()` return-address slots in a guard-less single-SRAM `_sbrk` configuration.
+
+- **Scope caveats & practical verdict**:
+  - The Cortex-M3 test relied on a **`newlib _sbrk` single-SRAM heap-stack layout with no MPU guard**. Typical FreeRTOS deployments using static-array heaps (`heap_1`–`heap_5`) or hardware MPU stack guards do not exhibit `_sbrk` collision, and end-to-end deterministic shellcode execution under UTF-8/NUL byte restrictions was not pursued further.
+  - Across real-world desktop, mobile, and Linux-based embedded deployments of MuJS/MuPDF (all of which enforce MMU guard pages), the realistic impact remains **Availability (DoS)**. Control-flow corruption is restricted strictly to specialized guard-less bare-metal/RTOS builds with overlapping heap-stack memory layout.
 
 ## Timeline
 
