@@ -1,7 +1,8 @@
 ---
-title: "mujs ≤ 1.3.11 — Uncontrolled C-Stack Recursion in itflatten() (CWE-674)"
-severity: High
+title: "mujs ≤ 1.3.11 — Uncontrolled C-Stack Recursion in itflatten() (CVE-2026-150743)"
+severity: Medium
 type: CWE-674 (Uncontrolled Recursion)
+cve: CVE-2026-150743
 affected_component: "mujs / MuPDF — jsproperty.c"
 affected_version: "≤ 1.3.11"
 patched_version: "Commit e9090f1 (2026-11-18)"
@@ -19,9 +20,10 @@ tags:
 
 | | |
 | --- | --- |
-| **Severity** | High |
+| **Severity** | Medium (DoS) |
 | **Type** | CWE-674 (Uncontrolled Recursion) |
-| **Status** | Fixed upstream ([commit `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)), CVE pending |
+| **CVE / VDB** | [CVE-2026-150743](https://www.cve.org/CVERecord?id=CVE-2026-150743) / [VDB-457105](https://vuldb.com/vuln/457105) |
+| **Status** | Fixed upstream ([commit `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)) |
 | **Affected** | `mujs` ≤ 1.3.11 (embedded in MuPDF & Sumatra PDF) |
 | **Affected file** | `jsproperty.c` → `itflatten()` (line 266) |
 | **Impact** | Denial of Service (native stack exhaustion / SIGSEGV) |
@@ -272,10 +274,12 @@ Varying the JS property name pattern produced a direct 1:1 correlation in the fa
 | 2026-11-02 | Vulnerability identified during `mujs` audit |
 | 2026-11-16 | Reported via Ghostscript Bugzilla ([Bug #710066](https://bugs.ghostscript.com/show_bug.cgi?id=710066)) |
 | 2026-11-18 | Fixed upstream in commit [`e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68) |
-| 2026-11-24 | VulDB submission (CVE pending) |
+| 2026-11-24 | Submitted to VulDB (`#1115409`) |
+| 2026-12-13 | **CVE-2026-150743** assigned ([VDB-457105](https://vuldb.com/vuln/457105)) |
 
 ## References
 
+- [CVE-2026-150743](https://www.cve.org/CVERecord?id=CVE-2026-150743) · [VulDB VDB-457105](https://vuldb.com/vuln/457105)
 - [Ghostscript Bug #710066](https://bugs.ghostscript.com/show_bug.cgi?id=710066)
 - [Upstream fix commit `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)
 - [CWE-674: Uncontrolled Recursion](https://cwe.mitre.org/data/definitions/674.html)

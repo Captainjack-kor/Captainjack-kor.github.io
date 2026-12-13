@@ -1,7 +1,8 @@
 ---
-title: "mujs ≤ 1.3.11 — itflatten() 프로토타입 체인 무제한 C 스택 재귀 (CWE-674)"
-severity: High
+title: "mujs ≤ 1.3.11 — itflatten() 프로토타입 체인 무제한 C 스택 재귀 (CVE-2026-150743)"
+severity: Medium
 type: CWE-674 (Uncontrolled Recursion)
+cve: CVE-2026-150743
 affected_component: "mujs / MuPDF — jsproperty.c"
 affected_version: "≤ 1.3.11"
 patched_version: "Commit e9090f1 (2026-11-18)"
@@ -19,9 +20,10 @@ tags:
 
 | | |
 | --- | --- |
-| **심각도** | High |
+| **심각도** | Medium (DoS) |
 | **유형** | CWE-674 (Uncontrolled Recursion) |
-| **상태** | 업스트림 패치 완료 ([commit `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)), CVE 대기 중 |
+| **CVE / VDB** | [CVE-2026-150743](https://www.cve.org/CVERecord?id=CVE-2026-150743) / [VDB-457105](https://vuldb.com/vuln/457105) |
+| **상태** | 업스트림 패치 완료 ([commit `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)) |
 | **영향 버전** | `mujs` ≤ 1.3.11 (MuPDF 및 Sumatra PDF 내장) |
 | **취약 파일** | `jsproperty.c` → `itflatten()` (line 266) |
 | **영향** | DoS (네이티브 C 스택 소진 / SIGSEGV) |
@@ -259,10 +261,12 @@ JS 프로퍼티 이름 패턴을 바꿀 때마다 폴트 주소가 정확히 1:1
 | 2026-11-02 | 취약점 발견 |
 | 2026-11-16 | Ghostscript Bugzilla 제보 ([Bug #710066](https://bugs.ghostscript.com/show_bug.cgi?id=710066)) |
 | 2026-11-18 | 업스트림 패치 ([commit `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)) |
-| 2026-11-24 | VulDB 등록 (CVE 대기 중) |
+| 2026-11-24 | VulDB 제보 (`#1115409`) |
+| 2026-12-13 | **CVE-2026-150743** 할당 ([VDB-457105](https://vuldb.com/vuln/457105)) |
 
 ## 참고 자료
 
+- [CVE-2026-150743](https://www.cve.org/CVERecord?id=CVE-2026-150743) · [VulDB VDB-457105](https://vuldb.com/vuln/457105)
 - [Ghostscript Bug #710066](https://bugs.ghostscript.com/show_bug.cgi?id=710066)
 - [패치 커밋 `e9090f1`](https://github.com/ArtifexSoftware/mujs/commit/e9090f1829b31d4d89ea2536a67ac39cf31dba68)
 - [CWE-674: Uncontrolled Recursion](https://cwe.mitre.org/data/definitions/674.html)

@@ -10,7 +10,7 @@ Pentester turned vulnerability researcher. 4+ years in web/app pentesting, now f
 
 | Project | Type | Severity | CVE | Link |
 | --- | --- | --- | --- | --- |
-| **mujs / MuPDF** | Uncontrolled Recursion (DoS) | High | Pending | [Bug #710066](https://bugs.ghostscript.com/show_bug.cgi?id=710066) |
+| **mujs / MuPDF** | Uncontrolled Recursion (DoS) | Medium | CVE-2026-150743 | [CVE Record](https://www.cve.org/CVERecord?id=CVE-2026-150743) |
 | **Espruino** | Integer Overflow (Storage) | Low (3.3) | CVE-2026-138305 | [CVE Record](https://www.cve.org/CVERecord?id=CVE-2026-138305) |
 | **Espruino** | OOB Write (RegExp) | Medium (5.3) | CVE-2026-138304 | [CVE Record](https://www.cve.org/CVERecord?id=CVE-2026-138304) |
 | **Nokogiri** | Memory Leak (XSLT) | Moderate (5.3) | CVE-2026-79771 | [Advisory](https://github.com/sparklemotion/nokogiri/security/advisories/GHSA-v2fc-qm4h-8hqv) |
